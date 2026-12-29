@@ -1,0 +1,1257 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>FoldVerse</title>
+<style>
+body{margin:0;font:15px system-ui,sans-serif;background:#0b0e13;color:#eee;overflow:hidden}
+#ui{position:fixed;top:8px;left:8px;right:8px;display:flex;flex-wrap:wrap;gap:6px}
+input,button{font:inherit;padding:6px 10px;border-radius:6px;border:1px solid #445;background:#1a202b;color:#eee}
+#cmd{flex:1;min-width:220px}
+#left{position:fixed;top:56px;left:8px;right:8px;display:flex;flex-direction:column;align-items:flex-start;gap:6px;pointer-events:none}
+#bar{display:flex;flex-direction:column;align-items:flex-start;gap:3px}
+#bar div{display:flex;flex-wrap:wrap;gap:4px;align-items:center;pointer-events:auto}
+#bar span{width:56px;color:#9ad;font-size:13px}
+#side{display:inline-flex;align-items:flex-start;pointer-events:auto}
+#seq{position:fixed;left:8px;right:8px;bottom:112px;padding:6px 8px;background:#141a24ee;border:1px solid #445;border-radius:8px}
+#seq[hidden]{display:none}
+#seq .head{display:flex;gap:8px;align-items:center;font-size:13px}
+#seq .res{display:flex;overflow-x:auto;padding-top:16px}
+#seq .res button{flex:none;width:17px;padding:2px 0;border:0;border-radius:0;font:13px monospace;position:relative;cursor:pointer}
+#seq .res button::before{content:attr(data-n);position:absolute;top:-14px;left:0;font-size:10px;color:#9ad}
+#seq .res button.on{background:#c2489a}
+#objs{display:flex;flex-direction:column;gap:3px;width:180px;max-height:calc(100vh - 370px);overflow:auto}
+#objs button{flex:none;text-align:left;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+#menu{padding:8px;background:#141a24ee;border:1px solid #445;border-radius:8px;max-width:min(580px,calc(100vw - 220px))}
+#menu[hidden]{display:none}
+#menu div{display:flex;flex-wrap:wrap;gap:4px;align-items:center;margin-bottom:4px}
+#menu span{width:44px;color:#9ad;font-size:13px}
+#bar button,#side button{font-size:13px;padding:3px 8px;cursor:pointer}
+button.on,#objs button.sel{background:#4a6fa5}
+#objs button.off{opacity:.45}
+#log{position:fixed;bottom:64px;left:8px;white-space:pre-wrap;max-width:90vw}
+</style>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"}}</script>
+</head>
+<body>
+<div id="ui">
+  <input type="file" id="file" accept=".pdb,.ent,.cif,.mmcif" multiple>
+  <input id="cmd" placeholder="fetch 1ubq  |  color chain  |  show sticks, resn HOH  (Enter)">
+</div>
+<div id="left"><div id="bar"></div>
+<div id="side"><div id="objs"></div><div id="menu" hidden></div></div></div>
+<div id="seq" hidden></div>
+<div id="log">FoldVerse: open a PDB/mmCIF file, or type: fetch 1ubq</div>
+<script type="module">
+import * as THREE from 'three';
+import {VRButton} from 'three/addons/webxr/VRButton.js';
+import {XRHandModelFactory} from 'three/addons/webxr/XRHandModelFactory.js';
+import {MarchingCubes} from 'three/addons/objects/MarchingCubes.js';
+
+const renderer = new THREE.WebGLRenderer({antialias:true, alpha:true});
+renderer.setSize(innerWidth, innerHeight);
+renderer.xr.enabled = true;
+document.body.appendChild(renderer.domElement);
+document.body.appendChild(VRButton.createButton(renderer, {optionalFeatures:['hand-tracking']}));
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x0b0e13);
+const camera = new THREE.PerspectiveCamera(60, innerWidth/innerHeight, 0.01, 100);
+camera.position.set(0, 1.4, 0);
+scene.add(new THREE.HemisphereLight(0xffffff, 0x333344, 2.2));
+const sun = new THREE.DirectionalLight(0xffffff, 1.2); sun.position.set(1,2,1); scene.add(sun);
+
+const room = new THREE.Group(); scene.add(room);
+const floor = new THREE.GridHelper(12, 48, 0x4a6fa5, 0x2a3446); room.add(floor);
+const ceiling = new THREE.GridHelper(12, 24, 0x1d2532, 0x1d2532); ceiling.position.y = 4; room.add(ceiling);
+for (const [x,z,r] of [[0,-6,0],[0,6,0],[-6,0,1],[6,0,1]]){
+  const wall = new THREE.GridHelper(12, 24, 0x222c3c, 0x222c3c);
+  wall.scale.z = 1/3; wall.rotation.order = 'YXZ'; wall.rotation.set(Math.PI/2, r*Math.PI/2, 0); wall.position.set(x,2,z); room.add(wall);
+}
+scene.fog = new THREE.Fog(0x0b0e13, 4, 11);
+const BG = scene.background, FOG = scene.fog, handModels = [];
+let passthrough = false, gridOn = true, savedGrid = true, handStyle = 'dots', arHands = null, centerIn = 0;
+function applyScene(){
+  const see = passthrough && renderer.xr.isPresenting;
+  scene.background = see ? null : BG; renderer.setClearAlpha(see ? 0 : 1); scene.fog = see ? null : FOG;
+  room.visible = gridOn;
+  for (const m of handModels) m.visible = handStyle === 'ghost';
+}
+const inAR = () => renderer.xr.isPresenting && (renderer.xr.getSession().environmentBlendMode || 'opaque') !== 'opaque';
+function sceneCommand(verb){
+  if (verb === 'passthrough'){
+    if (!inAR()) throw Error('to see your room, leave VR and press Enter AR');
+    passthrough = !passthrough; gridOn = !passthrough;
+  }
+  if (verb === 'grid') gridOn = !gridOn;
+  if (verb === 'hands') handStyle = {dots:'ghost', ghost:'off', off:'dots'}[handStyle];
+  applyScene(); drawPanel();
+  log(verb === 'passthrough' ? (passthrough ? 'showing your room' : 'virtual room') : verb === 'grid' ? 'grid ' + (gridOn ? 'on' : 'off') : 'hands: ' + handStyle);
+}
+// an Enter AR button next to Enter VR, on headsets that support passthrough
+navigator.xr?.isSessionSupported('immersive-ar').then(ok => {
+  if (!ok) return;
+  const b = document.createElement('button'); b.id = 'ARButton'; b.textContent = 'ENTER AR';
+  b.style.cssText = 'position:fixed;bottom:20px;left:calc(50% + 70px);z-index:999;padding:12px 18px';
+  b.onclick = async () => {
+    try {
+      const session = await navigator.xr.requestSession('immersive-ar', {optionalFeatures:['local-floor','bounded-floor','hand-tracking']});
+      renderer.xr.setReferenceSpaceType('local-floor'); await renderer.xr.setSession(session);
+    } catch (e) { log('AR did not start: ' + e.message); }
+  };
+  document.body.appendChild(b);
+}).catch(() => {});
+
+// holder: position/rotation/scale in the room. model: centred on the molecule, in angstroms
+const holder = new THREE.Group(), model = new THREE.Group();
+holder.position.set(0, 1.3, -0.8); holder.add(model); scene.add(holder);
+
+let objects = [], atoms = [], bonds = [], loaded = 0;   // atoms and bonds cover all objects
+const HYDRO = 'ALA VAL ILE LEU MET MSE PHE TRP PRO CYS'.split(' '), PHILIC = 'ARG LYS ASP GLU ASN GLN HIS SER THR TYR'.split(' ');
+let selections = [], cur = null, level = 'residue', selOp = 'new', lastPick = null, ver = 0, shifts = 0;
+let seqOpen = false, seqAt = 0, seqPage = 0, seqOver = -1, anchor = null;
+const RESERVED = 'pocket interface lowconf charged hydrophobic all polymer organic solvent chain resn resi name elem and or not off distance angle everything'.split(' ');
+function refresh(){
+  atoms = objects.flatMap(o => o.atoms); bonds = []; let off = 0;
+  for (const o of objects){ for (const [i,j] of o.bonds) bonds.push([i+off, j+off]); off += o.atoms.length; }
+}
+const findObj = name => { const o = objects.find(o => o.name.toLowerCase() === String(name).toLowerCase()); if (!o) throw Error('no object called ' + name); return o; };
+const RES = 'ALA ARG ASN ASP CYS GLN GLU GLY HIS ILE LEU LYS MET PHE PRO SER THR TRP TYR VAL MSE DA DC DG DT A C G U'.split(' ');
+const ELEM = {C:0x55cc55,N:0x3355ff,O:0xff3333,S:0xe6c832,P:0xff8800,H:0xdddddd};
+const NAMED = {red:0xff3333,green:0x33cc33,blue:0x3366ff,yellow:0xffee33,cyan:0x33dddd,magenta:0xee44ee,orange:0xff8800,white:0xffffff,grey:0x999999,gray:0x999999};
+const CHAINS = [0x33cc66,0x33cccc,0xdd55dd,0xeecc33,0xee7766,0x7788ee,0xff9933,0x99bb33];
+
+let lastMsg = '';
+function log(s){ document.getElementById('log').textContent = s; lastMsg = s; drawPanel(s); drawKeys(); }
+
+function makeAtom(name, resn, chain, resi, x, y, z, b, elem, het){
+  elem = (elem || name.replace(/[0-9]/g,'')[0] || 'C').toUpperCase();
+  return {name, resn, chain, resi, p:new THREE.Vector3(x,y,z), b, elem, het,
+          color:ELEM[elem] ?? 0xff77aa, show:new Set()};
+}
+
+function parsePDB(text){
+  const out = [];
+  for (const l of text.split('\n')){
+    if (l.startsWith('ENDMDL')) break;
+    if (!/^(ATOM|HETATM)/.test(l)) continue;
+    const alt = l[16]; if (alt !== ' ' && alt !== 'A') continue;
+    const f = (a,b) => l.slice(a,b).trim();
+    out.push(makeAtom(f(12,16), f(17,20), l[21].trim() || 'A', +f(22,26),
+      +f(30,38), +f(38,46), +f(46,54), +f(60,66), f(76,78), l[0]==='H'));
+  }
+  return out;
+}
+
+function parseCIF(text){
+  const cols = [], out = []; let first = null;
+  for (const l of text.split('\n')){
+    if (l.startsWith('_atom_site.')) { cols.push(l.trim().slice(11)); continue; }
+    if (!cols.length) continue;
+    if (!/^(ATOM|HETATM)/.test(l)) { if (out.length) break; continue; }
+    const v = l.match(/"[^"]*"|'[^']*'|\S+/g).map(s => s.replace(/^(["'])(.*)\1$/, '$2'));
+    const g = (...k) => { for (const n of k){ const i = cols.indexOf(n); if (i>=0 && v[i]!=='.' && v[i]!=='?') return v[i]; } return ''; };
+    const m = g('pdbx_PDB_model_num'); first ??= m; if (m !== first) break;
+    const alt = g('label_alt_id'); if (alt && alt !== 'A') continue;
+    out.push(makeAtom(g('auth_atom_id','label_atom_id'), g('auth_comp_id','label_comp_id'),
+      g('auth_asym_id','label_asym_id'), +g('auth_seq_id','label_seq_id') || 0,
+      +g('Cartn_x'), +g('Cartn_y'), +g('Cartn_z'), +g('B_iso_or_equiv'), g('type_symbol'), v[0]==='HETATM'));
+  }
+  return out;
+}
+
+function findBonds(list){
+  const grid = new Map(), key = (x,y,z) => x+','+y+','+z, cell = p => [p.x,p.y,p.z].map(c => Math.floor(c/2.5)), out = [];
+  list.forEach((a,i) => {
+    const [x,y,z] = cell(a.p);
+    for (let dx=-1;dx<2;dx++) for (let dy=-1;dy<2;dy++) for (let dz=-1;dz<2;dz++)
+      for (const j of grid.get(key(x+dx,y+dy,z+dz)) || []){
+        const b = list[j], d = a.p.distanceTo(b.p);
+        const max = (a.elem==='S'||b.elem==='S'||a.elem==='P'||b.elem==='P') ? 2.15 : 1.9;
+        if (d > 0.4 && d < max && !(a.elem==='H' && b.elem==='H')) out.push([j,i]);
+      }
+    const k = key(x,y,z); if (!grid.has(k)) grid.set(k, []); grid.get(k).push(i);
+  });
+  return out;
+}
+
+// PyMOL-like selections: all, chain A, resi 10-20+35, resn HEM, name CA, elem O, organic, polymer, with and / or / not
+function select(expr){
+  const tok = (expr || 'all').replace(/[()]/g,' $& ').trim().split(/\s+/);
+  let i = 0;
+  const or = () => { let f = and(); while (tok[i]==='or'){ i++; const g = and(), h = f; f = a => h(a)||g(a); } return f; };
+  const and = () => { let f = not(); while (tok[i]==='and'){ i++; const g = not(), h = f; f = a => h(a)&&g(a); } return f; };
+  const not = () => { if (tok[i]==='not'){ i++; const f = not(); return a => !f(a); } return prim(); };
+  const prim = () => {
+    const t = tok[i++];
+    if (t==='('){ const f = or(); if (tok[i++] !== ')') throw Error('missing )'); return f; }
+    if (t==='all') return () => true;
+    if (t==='polymer') return a => RES.includes(a.resn);
+    if (t==='organic') return a => !RES.includes(a.resn) && a.resn !== 'HOH';
+    if (t==='solvent') return a => a.resn === 'HOH';
+    const obj = objects.find(o => o.name.toLowerCase() === t?.toLowerCase());
+    if (obj) return a => a.obj === obj;
+    const saved = selections.find(x => x.name.toLowerCase() === t?.toLowerCase());
+    if (saved) return a => saved.set.has(a);
+    const v = tok[i++];
+    if (v === undefined) throw Error('unknown selection: ' + t);
+    const list = v.split('+');
+    const up = list.map(s=>s.toUpperCase());
+    if (t==='chain') return a => list.includes(a.chain) || (!atoms.some(b => list.includes(b.chain)) && up.includes(a.chain));
+    if (t==='resn') return a => up.includes(a.resn);
+    if (t==='name') return a => up.includes(a.name);
+    if (t==='elem') return a => list.map(s=>s.toUpperCase()).includes(a.elem);
+    if (t==='resi') return a => list.some(r => { const m = r.match(/^(-?\d+)(?:-(-?\d+))?$/); return m && a.resi >= +m[1] && a.resi <= +(m[2] ?? m[1]); });
+    throw Error('unknown selection: ' + t);
+  };
+  const f = or();
+  if (i < tok.length) throw Error('cannot read: ' + tok.slice(i).join(' '));
+  return atoms.filter(f);
+}
+
+const sphereGeo = new THREE.IcosahedronGeometry(1, 1);
+const cylGeo = new THREE.CylinderGeometry(1, 1, 1, 8, 1, true);
+const dummy = new THREE.Object3D(), UP = new THREE.Vector3(0,1,0), col = new THREE.Color();
+let measures = new THREE.Group();
+
+function instanced(geo, items, place){
+  if (!items.length) return;
+  const mesh = new THREE.InstancedMesh(geo, new THREE.MeshLambertMaterial(), items.length);
+  items.forEach((it,i) => { const color = place(it); dummy.updateMatrix(); mesh.setMatrixAt(i, dummy.matrix); mesh.setColorAt(i, col.set(color)); });
+  model.add(mesh);
+}
+function segment(a, b, radius){
+  const d = b.clone().sub(a), len = d.length();
+  dummy.position.copy(a).addScaledVector(d, 0.5);
+  dummy.quaternion.setFromUnitVectors(UP, d.normalize());
+  dummy.scale.set(radius, len, radius);
+}
+
+function rebuild(){
+  for (const c of [...model.children]) if (c !== measures && c !== marks && c !== glow){ model.remove(c); c.material.dispose(); c.isInstancedMesh ? c.dispose() : c.geometry.dispose(); }
+  const balls = atoms.filter(a => a.obj.on && (a.show.has('spheres') || a.show.has('sticks')));
+  instanced(sphereGeo, balls, a => {
+    dummy.position.copy(a.p); dummy.quaternion.identity();
+    dummy.scale.setScalar(a.show.has('spheres') ? (a.elem==='H' ? 1.1 : 1.6) : 0.22);
+    return a.color;
+  });
+  const halves = [];
+  for (const [i,j] of bonds){
+    const a = atoms[i], b = atoms[j];
+    if (!(a.obj.on && a.show.has('sticks') && b.show.has('sticks'))) continue;
+    const mid = a.p.clone().add(b.p).multiplyScalar(0.5);
+    halves.push([a.p, mid, a.color], [b.p, mid, b.color]);
+  }
+  instanced(cylGeo, halves, ([p,q,c]) => { segment(p,q,0.2); return c; });
+  // cartoon: smooth backbone tube through CA (protein) or P (nucleic acid)
+  const trace = atoms.filter(a => a.obj.on && RES.includes(a.resn) && (a.name==='CA' || a.name==='P'));
+  const tube = [];
+  for (let i=1;i<trace.length;i++){
+    const a = trace[i-1], b = trace[i];
+    if (a.obj !== b.obj || a.chain !== b.chain || a.name !== b.name || a.p.distanceTo(b.p) > (a.name==='CA' ? 4.5 : 8)) continue;
+    if (!(a.show.has('cartoon') && b.show.has('cartoon'))) continue;
+    const prev = trace[i-2]?.obj === a.obj && trace[i-2].chain === a.chain ? trace[i-2] : a;
+    const next = trace[i+1]?.obj === b.obj && trace[i+1].chain === b.chain ? trace[i+1] : b;
+    const pts = new THREE.CatmullRomCurve3([prev.p,a.p,b.p,next.p].map(p=>p.clone()), false, 'centripetal');
+    const s = [];
+    for (let k=0;k<=6;k++) s.push(pts.getPoint((1 + k/6)/3));
+    for (let k=0;k<6;k++) tube.push([s[k], s[k+1], k<3 ? a.color : b.color]);
+  }
+  instanced(cylGeo, tube, ([p,q,c]) => { segment(p,q,0.45); dummy.scale.y *= 1.15; return c; });
+  addLines();
+  for (const o of objects) if (o.on) addSurface(o.atoms.filter(a => a.show.has('surface')));
+  for (const g of measures.children) g.visible = g.userData.list.every(a => a.obj.on);
+  drawPanel(lastMsg);
+}
+
+// smooth molecular surface (Gaussian density), coloured by the closest atom
+function addSurface(list){
+  if (!list.length) return;
+  const box = new THREE.Box3().setFromPoints(list.map(a=>a.p)).expandByScalar(5);
+  const c = box.getCenter(new THREE.Vector3()), e = box.getSize(new THREE.Vector3()), side = Math.max(e.x,e.y,e.z);
+  const n = Math.max(32, Math.min(128, Math.ceil(side/0.9))), half = side/2, step = side/n;
+  const mc = new MarchingCubes(n, new THREE.MeshBasicMaterial(), false, false, 600000);
+  mc.isolation = 1;
+  const best = new Float32Array(n*n*n), owner = new Int32Array(n*n*n).fill(-1), origin = c.clone().subScalar(half);
+  list.forEach((a,ai) => {
+    const r2 = (a.elem==='H' ? 1.2 : 1.9)**2, q = a.p.clone().sub(origin).divideScalar(step), R = 3.6/step;
+    for (let z=Math.max(0,Math.ceil(q.z-R)); z<=Math.min(n-1,q.z+R); z++)
+      for (let y=Math.max(0,Math.ceil(q.y-R)); y<=Math.min(n-1,q.y+R); y++)
+        for (let x=Math.max(0,Math.ceil(q.x-R)); x<=Math.min(n-1,q.x+R); x++){
+          const v = Math.exp(-2*(((x-q.x)**2+(y-q.y)**2+(z-q.z)**2)*step*step/r2 - 1)), k = x+y*n+z*n*n;
+          mc.field[k] += v; if (v > best[k]){ best[k] = v; owner[k] = ai; }
+        }
+  });
+  mc.update();
+  const count = mc.geometry.drawRange.count, pos = mc.geometry.attributes.position.array.slice(0,count*3);
+  const nor = mc.geometry.attributes.normal.array.slice(0,count*3), colors = new Float32Array(count*3);
+  const clamp = v => Math.max(0, Math.min(n-1, Math.round(v*n/2 + n/2)));
+  for (let i=0;i<count;i++){
+    const k = clamp(pos[i*3]) + clamp(pos[i*3+1])*n + clamp(pos[i*3+2])*n*n;
+    col.set(list[owner[k]]?.color ?? 0x999999).toArray(colors, i*3);
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(pos,3));
+  g.setAttribute('normal', new THREE.BufferAttribute(nor,3));
+  g.setAttribute('color', new THREE.BufferAttribute(colors,3));
+  const mesh = new THREE.Mesh(g, new THREE.MeshLambertMaterial({vertexColors:true, side:THREE.DoubleSide}));
+  mesh.scale.setScalar(half); mesh.position.copy(c); model.add(mesh);
+  mc.geometry.dispose(); mc.material.dispose();
+}
+function addLines(){
+  const pos = [], colors = [];
+  for (const [i,j] of bonds){
+    const a = atoms[i], b = atoms[j];
+    if (!(a.obj.on && a.show.has('lines') && b.show.has('lines'))) continue;
+    const mid = a.p.clone().add(b.p).multiplyScalar(0.5);
+    for (const x of [a,b]){ pos.push(...x.p.toArray(), ...mid.toArray()); col.set(x.color); colors.push(col.r,col.g,col.b, col.r,col.g,col.b); }
+  }
+  if (!pos.length) return;
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos,3));
+  g.setAttribute('color', new THREE.Float32BufferAttribute(colors,3));
+  model.add(new THREE.LineSegments(g, new THREE.LineBasicMaterial({vertexColors:true})));
+}
+
+function zoom(sel){
+  if (!sel.length) throw Error('empty selection');
+  const shown = sel.filter(a => a.obj.on);
+  const box = new THREE.Box3().setFromPoints((shown.length ? shown : sel).map(a=>a.p));
+  const centre = box.getCenter(new THREE.Vector3()), size = Math.max(box.getSize(new THREE.Vector3()).length(), 8);
+  model.position.copy(centre).negate();
+  holder.scale.setScalar(0.6/size);
+}
+
+function colorBy(mode, sel){
+  if (mode==='chain'){
+    const ids = new Map(objects.map(o => [o, [...new Set(o.atoms.map(a=>a.chain))]]));
+    sel.forEach(a => a.color = CHAINS[(a.obj.tint + ids.get(a.obj).indexOf(a.chain)) % CHAINS.length]);
+  }
+  else if (mode==='element') sel.forEach(a => a.color = ELEM[a.elem] ?? 0xff77aa);
+  else if (mode==='plddt') sel.forEach(a => a.color = a.b>90 ? 0x0053d6 : a.b>70 ? 0x65cbf3 : a.b>50 ? 0xffdb13 : 0xff7d45);
+  else if (mode==='hydro') sel.forEach(a => a.color = HYDRO.includes(a.resn) ? 0xff9933 : PHILIC.includes(a.resn) ? 0x33bbee : 0x999999);
+  else if (mode==='charge') sel.forEach(a => a.color = a.resn==='ARG'||a.resn==='LYS' ? 0x2255ff : a.resn==='ASP'||a.resn==='GLU' ? 0xff2222 : 0xeeeeee);
+  else if (mode==='spectrum'){
+    const range = new Map();
+    for (const a of sel){ const r = range.get(a.obj) || [a.resi, a.resi]; range.set(a.obj, [Math.min(r[0],a.resi), Math.max(r[1],a.resi)]); }
+    sel.forEach(a => { const [lo,hi] = range.get(a.obj); a.color = new THREE.Color().setHSL(0.67*(1-(a.resi-lo)/(hi-lo||1)), 0.9, 0.55).getHex(); });
+  }
+  else if (mode in NAMED) sel.forEach(a => a.color = NAMED[mode]);
+  else throw Error('unknown colour: ' + mode);
+}
+
+function label(text){
+  const c = document.createElement('canvas'); c.width = 384; c.height = 96;
+  const g = c.getContext('2d'), tex = new THREE.CanvasTexture(c);
+  const s = new THREE.Sprite(new THREE.SpriteMaterial({map:tex, depthTest:false, fog:false}));
+  s.renderOrder = 10;
+  s.userData.write = t => { g.clearRect(0,0,384,96); g.font = 'bold 52px sans-serif'; g.textAlign = 'center';
+    g.lineWidth = 8; g.strokeStyle = '#000'; g.strokeText(t,192,66); g.fillStyle = '#fff'; g.fillText(t,192,66); tex.needsUpdate = true; };
+  s.userData.write(text); return s;
+}
+
+// measuring: choose a mode, then pick 2 atoms (distance) or 3 (angle, middle one is the vertex)
+const marks = new THREE.Group();
+let mode = null, picks = [];
+const marker = color => new THREE.Mesh(sphereGeo, new THREE.MeshBasicMaterial({color, transparent:true, opacity:0.6, depthTest:false}));
+const hover = marker(0xffffff), hoverTag = label(''); hover.visible = hoverTag.visible = false;
+const atomName = a => `${a.resn} ${a.chain}/${a.resi}/${a.name}`;
+const fullName = a => (objects.length > 1 ? a.obj.name + ': ' : '') + atomName(a);
+model.add(measures, marks); marks.add(hover, hoverTag);
+const prompt_ = () => mode ? `${mode}: pick atom ${picks.length+1} of ${mode==='angle'?3:2}` : 'measure off';
+function clearPicks(){ picks = []; for (const c of [...marks.children]) if (c !== hover && c !== hoverTag) marks.remove(c); }
+function addMeasure(list, quiet){
+  list = [...list];
+  const group = new THREE.Group(), mat = new THREE.MeshBasicMaterial({color:0xffee33, depthTest:false});
+  for (let j=1;j<list.length;j++){
+    const p = list[j-1].p, q = list[j].p, n = Math.max(3, Math.round(p.distanceTo(q)/0.6));
+    for (let k=0;k<n;k++){
+      segment(p.clone().lerp(q,k/n), p.clone().lerp(q,(k+0.55)/n), 0.1);
+      const dash = new THREE.Mesh(cylGeo, mat);
+      dash.position.copy(dummy.position); dash.quaternion.copy(dummy.quaternion); dash.scale.copy(dummy.scale); group.add(dash);
+    }
+  }
+  const [a,b,c] = list;
+  const text = c ? (a.p.clone().sub(b.p).angleTo(c.p.clone().sub(b.p))*180/Math.PI).toFixed(1)+'°' : a.p.distanceTo(b.p).toFixed(2)+' Å';
+  const t = label(text); t.position.copy(c ? b.p : a.p.clone().lerp(b.p,0.5)); group.add(t);
+  group.userData.list = list; measures.add(group);
+  if (!quiet) log((c ? 'angle: ' : 'distance: ') + text);
+}
+function redrawMeasures(){
+  const lists = measures.children.map(g => g.userData.list).filter(l => l.every(a => objects.includes(a.obj)));
+  measures.clear(); lists.forEach(l => addMeasure(l, true));
+}
+// closest visible atom to a ray given in world space
+function atomOnRay(worldRay){
+  model.updateWorldMatrix(true, false);
+  const local = worldRay.clone().applyMatrix4(model.matrixWorld.clone().invert());
+  const reach = Math.max(1, (0.012/holder.scale.x))**2;
+  let best = null, bestD = reach;
+  for (const a of atoms){
+    if (!a.obj.on || !a.show.size || (a.show.size===1 && a.show.has('cartoon') && a.name!=='CA' && a.name!=='P')) continue;
+    const d = local.distanceSqToPoint(a.p);
+    if (d < bestD){ bestD = d; best = a; }
+  }
+  return best;
+}
+function pick(a){
+  if (!a) return;
+  if (!mode){ lastPick = a; anchor = null; return applyPick(expand(a)); }
+  if (picks.includes(a)) return;
+  picks.push(a);
+  const m = marker(0xffee33); m.position.copy(a.p); marks.add(m);
+  if (picks.length === (mode==='angle' ? 3 : 2)){ addMeasure(picks); clearPicks(); log(document.getElementById('log').textContent + '  |  ' + prompt_()); }
+  else log(fullName(a) + '  |  ' + prompt_());
+}
+function setHover(a){
+  hover.visible = hoverTag.visible = !!a;
+  if (!a || hover.userData.atom === a) return void (hover.userData.atom = a);
+  hover.userData.atom = a; hover.position.copy(a.p); hoverTag.position.copy(a.p);
+  hoverTag.userData.write(atomName(a));
+}
+// keep labels and markers the same size in the room whatever the zoom
+function sizeOverlays(){
+  const k = 1/holder.scale.x;
+  for (const g of measures.children) for (const c of g.children) if (c.isSprite) c.scale.set(0.16*k, 0.04*k, 1);
+  for (const m of marks.children) m.isSprite ? m.scale.set(0.2*k, 0.05*k, 1) : m.scale.setScalar(Math.max(0.5, 0.007*k));
+  hoverTag.position.copy(hover.position); hoverTag.center.set(0.5, -0.4);
+}
+
+function load(text, file){
+  const parsed = /_atom_site\./.test(text) ? parseCIF(text) : parsePDB(text);
+  if (!parsed.length) throw Error('no atoms found in ' + file);
+  let base = file.replace(/\.(pdb|ent|cif|mmcif)$/i,'').replace(/[^A-Za-z0-9_.-]+/g,'_') || 'object';
+  if (RESERVED.includes(base.toLowerCase())) base += '_obj';
+  let name = base; for (let k=2; [...objects, ...selections].some(o => o.name.toLowerCase()===name.toLowerCase()); k++) name = base + '_' + k;
+  const o = {name, atoms:parsed, bonds:findBonds(parsed), on:true, tint:loaded++};
+  const residues = new Map(); o.chains = new Map();
+  for (const a of parsed){
+    const key = a.chain + '|' + a.resi + '|' + a.resn;
+    let r = residues.get(key);
+    if (!r){
+      r = {atoms:[], resn:a.resn, resi:a.resi, chain:a.chain}; residues.set(key, r);
+      if (RES.includes(a.resn)){ if (!o.chains.has(a.chain)) o.chains.set(a.chain, []); o.chains.get(a.chain).push(r); }
+    }
+    r.atoms.push(a); a.res = r;
+    a.obj = o;
+    if (RES.includes(a.resn)) a.show.add('cartoon');
+    else if (a.resn !== 'HOH') a.show.add('sticks');
+  }
+  objects.push(o); refresh();
+  colorBy('chain', parsed.filter(a => RES.includes(a.resn)));
+  if (objects.length === 1) holder.quaternion.identity();
+  zoom(atoms); rebuild();
+  log(`${name}: ${parsed.length} atoms, chains ${[...new Set(parsed.map(a=>a.chain))].join(' ')}` + (objects.length > 1 ? `  |  ${objects.length} objects loaded` : ''));
+}
+
+// alignment: match the two most similar chains by sequence, superpose their CA (or P) atoms, drop outliers
+const THREE1 = Object.fromEntries('ALA:A ARG:R ASN:N ASP:D CYS:C GLN:Q GLU:E GLY:G HIS:H ILE:I LEU:L LYS:K MET:M MSE:M PHE:F PRO:P SER:S THR:T TRP:W TYR:Y VAL:V'.split(' ').map(x=>x.split(':')));
+const SIMILAR = ['ILVM','FYW','KR','DE','NQ','ST','AG'];
+const sameGroup = (a,b) => SIMILAR.some(g => g.includes(a) && g.includes(b));
+function chainTraces(o){
+  const out = new Map();
+  for (const a of o.atoms) if (RES.includes(a.resn) && (a.name==='CA' || a.name==='P')){
+    if (!out.has(a.chain)) out.set(a.chain, []);
+    out.get(a.chain).push(a);
+  }
+  return [...out.values()].filter(c => c.length >= 3);
+}
+function seqAlign(p, q){
+  const s = p.map(a => THREE1[a.resn] || a.resn), t = q.map(a => THREE1[a.resn] || a.resn), n = s.length, m = t.length, w = m+1;
+  const back = new Uint8Array((n+1)*w), H = new Float32Array(w), F = new Float32Array(w).fill(-1e9);
+  let best = 0, bi = 0, bj = 0;
+  for (let i=1;i<=n;i++){
+    let diag = 0, E = -1e9; H[0] = 0;
+    for (let j=1;j<=m;j++){
+      let bits = 0;
+      if (E-1 > H[j-1]-8){ E -= 1; bits |= 4; } else E = H[j-1]-8;
+      if (F[j]-1 > H[j]-8){ F[j] -= 1; bits |= 8; } else F[j] = H[j]-8;
+      let h = diag + (s[i-1]===t[j-1] ? 4 : sameGroup(s[i-1],t[j-1]) ? 1 : -1);
+      if (E > h){ h = E; bits |= 1; }
+      if (F[j] > h){ h = F[j]; bits = (bits & ~3) | 2; }
+      diag = H[j]; H[j] = h; back[i*w+j] = bits;
+      if ((i===n || j===m) && h > best){ best = h; bi = i; bj = j; }
+    }
+  }
+  const pairs = []; let i = bi, j = bj, state = 0;
+  while (i>0 && j>0){
+    const bits = back[i*w+j];
+    if (state===0){ state = bits & 3; if (!state){ pairs.push([p[i-1], q[j-1]]); i--; j--; } }
+    else if (state===1){ j--; if (!(bits & 4)) state = 0; }
+    else { i--; if (!(bits & 8)) state = 0; }
+  }
+  return {pairs, score:best};
+}
+// best rotation (Horn's quaternion method, Jacobi eigen solver)
+function fit(pairs){
+  const cm = new THREE.Vector3(), ct = new THREE.Vector3();
+  for (const [a,b] of pairs){ cm.add(a.p); ct.add(b.p); }
+  cm.divideScalar(pairs.length); ct.divideScalar(pairs.length);
+  const S = [[0,0,0],[0,0,0],[0,0,0]];
+  for (const [a,b] of pairs){
+    const u = a.p.clone().sub(cm).toArray(), v = b.p.clone().sub(ct).toArray();
+    for (let i=0;i<3;i++) for (let j=0;j<3;j++) S[i][j] += u[i]*v[j];
+  }
+  const [[xx,xy,xz],[yx,yy,yz],[zx,zy,zz]] = S;
+  const A = [[xx+yy+zz, yz-zy, zx-xz, xy-yx], [yz-zy, xx-yy-zz, xy+yx, zx+xz], [zx-xz, xy+yx, -xx+yy-zz, yz+zy], [xy-yx, zx+xz, yz+zy, -xx-yy+zz]];
+  const V = [[1,0,0,0],[0,1,0,0],[0,0,1,0],[0,0,0,1]];
+  for (let sweep=0;sweep<40;sweep++) for (let i=0;i<3;i++) for (let j=i+1;j<4;j++){
+    if (Math.abs(A[i][j]) < 1e-9) continue;
+    const th = (A[j][j]-A[i][i])/(2*A[i][j]), t = (th<0?-1:1)/(Math.abs(th)+Math.hypot(th,1)), c = 1/Math.hypot(t,1), sn = t*c;
+    for (const M of [A,V]) for (let k=0;k<4;k++){ const x = M[k][i], y = M[k][j]; M[k][i] = c*x - sn*y; M[k][j] = sn*x + c*y; }
+    for (let k=0;k<4;k++){ const x = A[i][k], y = A[j][k]; A[i][k] = c*x - sn*y; A[j][k] = sn*x + c*y; }
+  }
+  let top = 0; for (let k=1;k<4;k++) if (A[k][k] > A[top][top]) top = k;
+  const q = new THREE.Quaternion(V[1][top], V[2][top], V[3][top], V[0][top]).normalize();
+  const move = p => p.sub(cm).applyQuaternion(q).add(ct);
+  return move;
+}
+function align(mob, tgt){
+  if (mob === tgt) throw Error('pick an object other than the reference (' + tgt.name + ')');
+  let best = null;
+  for (const c of chainTraces(mob)) for (const d of chainTraces(tgt)){
+    if ((c[0].name) !== (d[0].name)) continue;
+    const r = seqAlign(c, d); if (!best || r.score > best.score) best = r;
+  }
+  if (!best || best.pairs.length < 3) throw Error(`cannot align ${mob.name}: too few matching residues`);
+  let keep = best.pairs, move, rmsd;
+  for (let cycle=0;;cycle++){
+    move = fit(keep);
+    const d = keep.map(([a,b]) => move(a.p.clone()).distanceTo(b.p));
+    rmsd = Math.sqrt(d.reduce((t,x) => t+x*x, 0)/d.length);
+    const next = keep.filter((_,i) => d[i] <= Math.max(2*rmsd, 0.5));
+    if (cycle === 5 || next.length === keep.length || next.length < 3) break;
+    keep = next;
+  }
+  mob.atoms.forEach(a => move(a.p));
+  return `${mob.name} on ${tgt.name}: RMSD ${rmsd.toFixed(2)} Å over ${keep.length}/${best.pairs.length} residues`;
+}
+function prune(){
+  shifts++; lastPick = anchor = null; seqAt = 0;
+  for (const x of [...selections]){ x.set = new Set([...x.set].filter(a => objects.includes(a.obj))); x.ver = ++ver; if (!x.set.size) drop(x); }
+}
+function afterMove(){ prune(); clearPicks(); setHover(null); redrawMeasures(); if (atoms.length) zoom(atoms); rebuild(); }
+
+// ---------- selections: point and click instead of typing ----------
+const isPoly = a => RES.includes(a.resn), isLig = a => !isPoly(a) && a.resn !== 'HOH';
+const expand = a => level==='atom' ? [a] : level==='residue' ? a.res.atoms : level==='chain' ? a.obj.atoms.filter(b => b.chain===a.chain) : a.obj.atoms;
+const withResidues = list => [...new Set(list.map(a => a.res))].flatMap(r => r.atoms);
+function near(cands, src, d){
+  const grid = new Map(), cell = p => [p.x,p.y,p.z].map(v => Math.floor(v/d));
+  for (const a of src){ const k = cell(a.p).join(); if (!grid.has(k)) grid.set(k, []); grid.get(k).push(a.p); }
+  return cands.filter(a => {
+    const [x,y,z] = cell(a.p);
+    for (let i=-1;i<2;i++) for (let j=-1;j<2;j++) for (let k=-1;k<2;k++)
+      if (grid.get(`${x+i},${y+j},${z+k}`)?.some(p => p.distanceToSquared(a.p) <= d*d)) return true;
+    return false;
+  });
+}
+function describe(x){
+  const res = [...new Set([...x.set].map(a => a.res))];
+  if (x.set.size === 1) return atomName([...x.set][0]);
+  return res.length === 1 ? `${res[0].resn} ${res[0].chain}/${res[0].resi}` : `${res.length} residues`;
+}
+function newSelection(name){ const x = {name, set:new Set(), ver:0, clicked:false}; selections.push(x); return x; }
+function freeName(){ let k = 1; while ([...selections, ...objects].some(x => x.name === 'sel'+k)) k++; return 'sel'+k; }
+function focus(x){ cur = x; chosen = x.name; menuOpen = true; }
+function drop(x){ selections = selections.filter(y => y !== x); if (cur === x) cur = null; if (chosen === x.name) chosen = 'all'; }
+// a click replaces the current click selection; Add / Remove edit it
+function applyPick(list){
+  if (selOp === 'remove'){ if (!cur) return log('nothing selected yet'); list.forEach(a => cur.set.delete(a)); }
+  else {
+    if (!cur || (selOp === 'new' && !cur.clicked)){ cur = newSelection(freeName()); cur.clicked = true; }
+    if (selOp === 'new') cur.set.clear();
+    list.forEach(a => cur.set.add(a));
+  }
+  cur.ver = ++ver;
+  if (!cur.set.size){ drop(cur); drawPanel(); return log('selection is empty'); }
+  focus(cur); log(`${cur.name}: ${describe(cur)}` + (cur.set.size === 1 ? `  B=${[...cur.set][0].b}` : ''));
+}
+function preset(kind){
+  const visible = objects.filter(o => o.on).flatMap(o => o.atoms), poly = visible.filter(isPoly);
+  const scope = objects.find(o => o.name === chosen)?.atoms ?? visible;
+  const own = cur?.clicked ? [...cur.set] : [];
+  let hits, none = 'nothing found';
+  if (kind === 'pocket'){
+    let lig = own.filter(isLig); if (!lig.length) lig = scope.filter(isLig);
+    if (!lig.length) throw Error('no ligand loaded, so there is no pocket to find');
+    hits = near(poly, lig, 5);
+  }
+  else if (kind === 'interface'){
+    none = 'no interface found: select one side first, or load a complex';
+    const a = own.filter(isPoly);
+    if (a.length){
+      const mine = new Set(a);
+      let b = poly.filter(x => !mine.has(x) && x.obj === a[0].obj);
+      if (!b.length) b = poly.filter(x => !mine.has(x));
+      hits = near(a, b, 5).concat(near(b, a, 5));
+    } else {
+      hits = [];
+      for (const o of new Set(scope.map(x => x.obj))){
+        const mine = o.atoms.filter(isPoly);
+        for (const id of new Set(mine.map(x => x.chain))) for (const x of near(mine.filter(x => x.chain===id), mine.filter(x => x.chain!==id), 5)) hits.push(x);
+      }
+    }
+  }
+  else if (kind === 'lowconf') hits = scope.filter(x => isPoly(x) && (x.name==='CA' || x.name==='P') && x.b < 70);
+  else if (kind === 'charged') hits = scope.filter(x => ['ARG','LYS','ASP','GLU'].includes(x.resn));
+  else if (kind === 'hydrophobic') hits = scope.filter(x => HYDRO.includes(x.resn));
+  else throw Error('unknown finder: ' + kind);
+  if (!hits.length) throw Error(none);
+  const x = selections.find(y => y.name === kind) ?? newSelection(kind);
+  x.set = new Set(withResidues(hits)); x.ver = ++ver; x.clicked = false; lastPick = null; selOp = 'new'; focus(x);
+  log(`${x.name}: ${describe(x)}` + (kind === 'lowconf' ? '  (B-factor read as pLDDT)' : ''));
+}
+function selectionCommand(verb, args){
+  if (verb === 'level'){
+    if (!['atom','residue','chain','object'].includes(args[0])) throw Error('level atom, residue, chain or object');
+    level = args[0]; mode = null; clearPicks();
+    if (cur?.clicked && selOp === 'new' && lastPick) return applyPick(expand(lastPick));
+    drawPanel(); return log('clicks now select: ' + level);
+  }
+  if (verb === 'selmode'){
+    selOp = selOp === args[0] ? 'new' : args[0]; mode = null; clearPicks(); drawPanel();
+    return log(selOp === 'new' ? 'clicks replace the selection' : `clicks ${selOp} ${level}s`);
+  }
+  if (verb === 'deselect' || verb === 'new'){ cur = anchor = lastPick = null; selOp = 'new'; chosen = 'all'; menuOpen = false; drawPanel(); return log(verb === 'new' ? 'the next click starts a new selection' : 'nothing selected'); }
+  if (verb === 'seq'){
+    const asked = args[0] ? findObj(args[0]) : null;
+    seqOpen = asked ? true : !seqOpen; anchor = null; seqPage = 0;
+    const want = asked ? asked.atoms[0] : cur ? [...cur.set][0] : objects.find(o => o.name === chosen)?.atoms[0];
+    if (seqOpen && want) seqAt = Math.max(0, seqChains().findIndex(c => c.o === want.obj && (asked || !cur || c.id === want.chain)));
+    drawPanel(); return log(seqOpen ? 'click the first residue, then the last' : 'sequence closed');
+  }
+  if (verb === 'find') return preset(args[0]);
+  if (verb === 'select'){
+    const [name, expr] = args;
+    if (!/^[A-Za-z]\w*$/.test(name) || RESERVED.includes(name.toLowerCase()) || objects.some(o => o.name === name)) throw Error('use: select name, expression');
+    const hits = select(expr); if (!hits.length) throw Error('that selects nothing');
+    const x = selections.find(y => y.name === name) ?? newSelection(name);
+    x.set = new Set(hits); x.ver = ++ver; focus(x); return log(`${name}: ${describe(x)}`);
+  }
+  if (!cur) throw Error('select something first');
+  if (verb === 'keep'){ cur.clicked = false; selOp = 'new'; drawPanel(); return log(cur.name + ' kept: the next click starts a new one'); }
+  const src = [...cur.set];
+  if (verb === 'around') for (const a of withResidues(near(objects.filter(o => o.on).flatMap(o => o.atoms).filter(a => a.resn !== 'HOH'), src, 5))) cur.set.add(a);
+  if (verb === 'invert'){
+    const rest = [...new Set(src.map(a => a.obj))].flatMap(o => o.atoms).filter(a => !cur.set.has(a) && a.resn !== 'HOH');
+    if (!rest.length) throw Error('nothing left to select');
+    cur.set = new Set(rest);
+  }
+  cur.ver = ++ver; cur.clicked = false; focus(cur); log(`${cur.name}: ${describe(cur)}`);
+}
+const SELECTION_VERBS = ['level','selmode','keep','new','deselect','around','invert','seq','find','select'];
+
+// sequence strip
+const seqChains = () => objects.flatMap(o => [...o.chains].map(([id,res]) => ({o, id, res})));
+const letter = r => THREE1[r.resn] || r.resn.slice(-1);
+const chosenResidue = r => !!cur && r.atoms.some(a => cur.set.has(a));
+function seqClick(res, i){
+  const range = anchor && anchor.res === res && anchor.i !== i;
+  const picked = range ? res.slice(Math.min(i, anchor.i), Math.max(i, anchor.i)+1) : [res[i]];
+  anchor = range ? null : {res, i}; lastPick = null; mode = null; clearPicks();
+  applyPick(picked.flatMap(r => r.atoms));
+}
+function seqStep(d){ const n = seqChains().length; if (!n) return; seqAt = (seqAt+d+n) % n; seqPage = 0; seqOver = -1; drawPanel(); }
+
+// pink halo on the current selection
+const glow = new THREE.Group(); model.add(glow);
+const glowGeo = new THREE.IcosahedronGeometry(1, 0);
+let glowKey = '';
+function drawGlow(){
+  const x = selections.find(y => y.name === chosen) ?? cur;
+  const key = x ? [x.name, x.ver, shifts, ...objects.map(o => +o.on)].join() : '';
+  if (key === glowKey) return; glowKey = key;
+  for (const m of [...glow.children]){ glow.remove(m); m.material.dispose(); m.dispose(); }
+  const list = x ? [...x.set].filter(a => a.obj.on) : [];
+  if (!list.length) return;
+  const mesh = new THREE.InstancedMesh(glowGeo, new THREE.MeshBasicMaterial({color:0xff55cc, transparent:true, opacity:0.45, depthWrite:false}), list.length);
+  list.forEach((a,i) => { dummy.position.copy(a.p); dummy.quaternion.identity(); dummy.scale.setScalar(0.6); dummy.updateMatrix(); mesh.setMatrixAt(i, dummy.matrix); });
+  glow.add(mesh);
+}
+
+// put a half-written command on whichever keyboard is in use
+function prefill(text, hint){
+  if (renderer.xr.isPresenting){ typed = text; shift = false; }
+  else { $('cmd').value = text; $('cmd').focus(); }
+  log(hint);
+}
+const NAME_IDEAS = ['active_site','binding_site','mutations','loop','helix','domain1','domain2'];
+function rename(from, to){
+  const low = x => x.name.toLowerCase() === String(from).toLowerCase();
+  const item = selections.find(low) ?? objects.find(low);
+  if (!item) throw Error('nothing called ' + from);
+  if (!to) return prefill(`rename ${item.name}, `, 'type the new name, then Enter');
+  to = to.replace(/\s+/g, '_');
+  if (!/^[\w.-]+$/.test(to) || RESERVED.includes(to.toLowerCase())) throw Error('that name cannot be used, try another');
+  if ([...objects, ...selections].some(x => x !== item && x.name.toLowerCase() === to.toLowerCase())) throw Error('there is already something called ' + to);
+  const old = item.name; item.name = to; if (chosen === old) chosen = to;
+  if (selections.includes(item)){ item.clicked = false; lastPick = null; }
+  drawPanel(); log(`${old} is now ${to}`);
+}
+
+async function run(line){
+  try {
+    const m = line.trim().match(/^(\S+)\s*(.*)$/); if (!m) return;
+    const [, verb, rest] = m, args = rest.split(',').map(s=>s.trim());
+    if (verb==='fetch'){
+      const id = args[0].toUpperCase();
+      const r = await fetch(`https://files.rcsb.org/download/${encodeURIComponent(id)}.cif`);
+      if (!r.ok) throw Error('not found: ' + id);
+      return load(await r.text(), id);
+    }
+    if (['passthrough','grid','hands'].includes(verb)) return sceneCommand(verb);
+    if (verb==='add'){
+      if (renderer.xr.isPresenting) return prefill('fetch ', 'type a PDB ID, then Enter');
+      return $('file').click();
+    }
+    if (!atoms.length) throw Error('load a structure first');
+    if (verb==='rename') return rename(args[0], args[1]);
+    if (SELECTION_VERBS.includes(verb)) return selectionCommand(verb, args);
+    if (verb==='edit' || verb==='delete' || (verb==='remove' && selections.some(x => x.name === args[0]))){
+      const x = selections.find(y => y.name === args[0]); if (!x) throw Error('no selection called ' + args[0]);
+      if (verb==='edit'){ x.clicked = false; focus(x); return log('editing ' + x.name); }
+      drop(x); drawPanel(); return log('deleted ' + x.name);
+    }
+    if (verb==='align'){
+      const tgt = args[1] ? findObj(args[1]) : objects[0];
+      const movers = args[0]==='all' ? objects.filter(o => o!==tgt) : [findObj(args[0])];
+      if (!movers.length) throw Error('load a second structure to align');
+      const msgs = movers.map(o => { try { return align(o, tgt); } catch (e) { return e.message; } });
+      afterMove(); return log(msgs.join('  |  '));
+    }
+    if (verb==='ref'){ const o = findObj(args[0]); objects = [o, ...objects.filter(x => x!==o)]; refresh(); drawPanel(); return log(o.name + ' is now the reference for Align'); }
+    if (verb==='onoff' || verb==='enable' || verb==='disable'){
+      const list = args[0]==='all' ? objects : [findObj(args[0])];
+      const on = verb==='enable' || (verb==='onoff' && !list.every(o => o.on));
+      list.forEach(o => o.on = on); clearPicks(); setHover(null); rebuild(); return log('> ' + line);
+    }
+    if (verb==='remove'){
+      const list = args[0]==='all' ? objects : [findObj(args[0])];
+      objects = objects.filter(o => !list.includes(o)); refresh(); afterMove(); return log('removed ' + list.map(o=>o.name).join(', '));
+    }
+    if (verb==='show' || verb==='hide'){
+      const rep = args[0] || 'everything';
+      if (!['cartoon','sticks','lines','spheres','surface','everything'].includes(rep)) throw Error('use cartoon, sticks, lines, spheres or surface');
+      for (const a of select(args[1] || (rep==='surface' && verb==='show' ? 'polymer' : 'all'))){
+        if (verb==='show') a.show.add(rep==='everything' ? 'sticks' : rep);
+        else rep==='everything' ? a.show.clear() : a.show.delete(rep);
+      }
+    }
+    else if (verb==='color') colorBy(args[0], select(args[1]));
+    else if (verb==='toggle'){
+      const sel = select(args[1]), rep = args[0]; if (!sel.length) throw Error('nothing to show');
+      const on = sel.some(a => a.show.has(rep)); sel.forEach(a => on ? a.show.delete(rep) : a.show.add(rep));
+    }
+    else if (verb==='center') center();
+    else if (verb==='clear'){ measures.clear(); clearPicks(); }
+    else if (verb==='undo'){
+      if (picks.length){ picks.pop(); marks.remove(marks.children.at(-1)); } else measures.remove(measures.children.at(-1) ?? marks);
+      drawPanel(); return log('undone' + (mode ? '  |  ' + prompt_() : ''));
+    }
+    else if (verb==='measure'){
+      const want = args[0] || 'distance';
+      if (!['distance','angle','off'].includes(want)) throw Error('measure distance, angle or off');
+      mode = want==='off' || want===mode ? null : want; clearPicks(); drawPanel(); return log(prompt_());
+    }
+    else if (verb==='zoom' || verb==='orient') zoom(select(args[0]));
+    else if (verb==='reset'){ holder.quaternion.identity(); for (const m of [panel, keyboard, seqPanel]){ m.position.copy(m.userData.home.p); m.quaternion.copy(m.userData.home.q); } center(); zoom(atoms); }
+    else if (verb==='distance'){
+      const a = select(args[0]), b = select(args[1]);
+      if (a.length !== 1 || b.length !== 1) throw Error(`each side needs exactly 1 atom (got ${a.length}, ${b.length})`);
+      return addMeasure([a[0], b[0]]);
+    }
+    else throw Error('unknown command: ' + verb);
+    rebuild(); log('> ' + line);
+  } catch (e) { log(e.message); }
+}
+
+// buttons for one object, or for 'all'
+function actions(target){
+  const all = target === 'all', picked = selections.some(x => x.name === target);
+  const scope = base => all ? base : picked || base === 'all' ? target : `${target} and ${base}`;
+  const tog = (label, rep, base) => [label, `toggle ${rep}, ${scope(base)}`, () => select(scope(base)).some(a => a.show.has(rep))];
+  const paint = (label, mode, base='polymer') => [label, `color ${mode}, ${scope(base)}`];
+  const view = all
+    ? [['On / Off','onoff all', () => objects.every(o=>o.on)], ['Zoom all','zoom all'], ['Zoom ligand','zoom organic'],
+       ['Hide all','hide everything'], ['Align all','align all']]
+    : [['On / Off',`onoff ${target}`, () => findObj(target).on], ['Zoom',`zoom ${target}`], ['Zoom ligand',`zoom ${target} and organic`],
+       ['Hide all',`hide everything, ${target}`], ['Sequence',`seq ${target}`], ['Align to ref',`align ${target}`], ['Make ref',`ref ${target}`, () => objects[0]?.name===target], ['Rename',`rename ${target}`], ['Remove',`remove ${target}`]];
+  if (picked) return [
+    ['Show', ['cartoon','sticks','lines','spheres','surface'].map(r => tog(r[0].toUpperCase()+r.slice(1), r, 'all'))],
+    ['Color', [paint('By chain','chain'), paint('Element','element'), paint('Spectrum','spectrum'), paint('pLDDT','plddt'),
+      paint('Hydrophobic','hydro'), paint('Charge +/-','charge'), paint('Red','red'), paint('Blue','blue'), paint('Yellow','yellow')]],
+    ['View', [['Zoom',`zoom ${target}`], ['Hide',`hide everything, ${target}`], ['Edit',`edit ${target}`, () => cur?.name === target], ['Rename',`rename ${target}`], ['Delete',`delete ${target}`]]],
+  ];
+  return [
+    ['Show', [tog('Cartoon','cartoon','polymer'), tog('Sticks','sticks','polymer'), tog('Lines','lines','polymer'),
+      tog('Spheres','spheres','polymer'), tog('Surface','surface','polymer'), tog('Ligands','sticks','organic'), tog('Waters','spheres','solvent')]],
+    ['Color', [paint('By chain','chain'), paint('Element','element','all'), paint('Spectrum','spectrum'), paint('pLDDT','plddt','all'),
+      paint('Hydrophobic','hydro'), paint('Charge +/-','charge'), paint('Red','red'), paint('Blue','blue'), paint('Grey','grey')]],
+    ['View', view],
+  ];
+}
+const ALWAYS = [['Distance','measure distance', () => mode==='distance'], ['Angle','measure angle', () => mode==='angle'],
+  ['Undo','undo'], ['Clear','clear'], ['Done','measure off'], ['Center','center'], ['Reset','reset']];
+const SELECT = [...['atom','residue','chain','object'].map(l => [l[0].toUpperCase()+l.slice(1), `level ${l}`, () => !mode && level===l]),
+  ['Add','selmode add', () => selOp==='add'], ['Remove','selmode remove', () => selOp==='remove'], ['+ New','new'],
+  ['Around 5 Å','around'], ['Invert','invert'], ['Sequence','seq', () => seqOpen]];
+const HANDS = ['', 'hands', () => handStyle !== 'off'];
+Object.defineProperty(HANDS, 0, {get: () => ({dots:'Dot hands', ghost:'Ghost hands', off:'No hands'})[handStyle]});
+const SCENE = [['My room','passthrough', () => passthrough && inAR()], ['Grid','grid', () => gridOn], HANDS];
+const FIND = [['Pocket','find pocket'], ['Interface','find interface'], ['Low pLDDT','find lowconf'], ['Charged','find charged'], ['Hydrophobic','find hydrophobic']];
+
+let chosen = 'all', menuOpen = false, objPage = 0, hoverKey = '';
+const isOn = active => !!active && (SCENE.some(x => x[2] === active) || !!atoms.length) && !!active();
+
+// flat page
+const $ = id => document.getElementById(id);
+function button(label, onclick, cls){ const b = Object.assign(document.createElement('button'), {textContent:label, onclick}); if (cls) b.className = cls; return b; }
+function choose(target){ chosen = target; menuOpen = true; drawPanel(); }
+let listKey = null;
+const entries = () => [{name:'all', label:'All'}, ...objects.map(o => ({name:o.name, label:o.name, obj:o})),
+  ...selections.map(x => ({name:x.name, label:'✦ ' + x.name, sel:x}))];
+function renderUI(){
+  const list = entries();
+  if (!list.some(e => e.name === chosen)) chosen = 'all';
+  $('bar').replaceChildren(...[['Measure',ALWAYS], ['Select',SELECT], ['Find',FIND], ['Scene',SCENE]].map(([title, items]) => {
+    const row = document.createElement('div');
+    row.append(Object.assign(document.createElement('span'), {textContent:title}),
+      ...items.map(([t,cmd,active]) => button(t, () => run(cmd), isOn(active) ? 'on' : '')));
+    return row;
+  }));
+  const names = list.map(e => e.name);
+  if (names.join() !== listKey){
+    listKey = names.join();
+    $('objs').replaceChildren(...list.map(e => {
+      const b = button(e.label, () => choose(e.name)); b.onmouseenter = () => choose(e.name); b.title = e.name; b.dataset.name = e.name; return b;
+    }), button('+ Add structure', () => run('add')));
+  }
+  for (const b of $('objs').children){
+    b.classList.toggle('sel', menuOpen && b.dataset.name === chosen);
+    b.classList.toggle('off', objects.some(o => o.name === b.dataset.name && !o.on));
+  }
+  $('menu').hidden = !(menuOpen && atoms.length);
+  if ($('menu').hidden) return;
+  $('menu').replaceChildren(...actions(chosen).map(([title, items]) => {
+    const row = document.createElement('div');
+    row.append(Object.assign(document.createElement('span'), {textContent:title}),
+      ...items.map(([t,cmd,active]) => button(t, () => run(cmd), isOn(active) ? 'on' : '')));
+    return row;
+  }));
+}
+let seqKey = '';
+function renderSeq(){
+  const box = $('seq'), chains = seqChains(), c = chains[seqAt] ?? chains[0];
+  box.hidden = !(seqOpen && c);
+  if (box.hidden){ seqKey = ''; return; }
+  const key = [c.o.name, c.id, cur?.name, cur?.ver].join();
+  if (key === seqKey) return; seqKey = key;
+  const left = box.querySelector('.res')?.scrollLeft || 0;
+  const head = Object.assign(document.createElement('div'), {className:'head'}), strip = Object.assign(document.createElement('div'), {className:'res'});
+  head.append(button('‹', () => seqStep(-1)), `${c.o.name} · chain ${c.id}: click the first residue, then the last`, button('›', () => seqStep(1)), button('×', () => run('seq')));
+  c.res.forEach((r,i) => {
+    const b = button(letter(r), () => seqClick(c.res, i), chosenResidue(r) ? 'on' : '');
+    b.title = `${r.resn} ${r.resi}`; b.dataset.n = i % 10 === 0 ? r.resi : ''; strip.append(b);
+  });
+  box.replaceChildren(head, strip); strip.scrollLeft = left;
+}
+$('side').onmouseleave = () => { menuOpen = false; renderUI(); };
+
+// in-headset panel
+const pc = document.createElement('canvas'); pc.width = 1050; pc.height = 1020;
+const pt = new THREE.CanvasTexture(pc); pt.colorSpace = THREE.SRGBColorSpace;
+const panel = new THREE.Mesh(new THREE.PlaneGeometry(0.66, 0.641), new THREE.MeshBasicMaterial({map:pt}));
+panel.position.set(-0.6, 1.22, -0.6); panel.rotation.y = 0.65; panel.visible = false;
+const ui = new THREE.Group(); ui.add(panel); scene.add(ui);
+// a bar under each panel: pinch or trigger on it and drag, like the Quest menus
+function addHandle(mesh){
+  const bar = new THREE.Mesh(new THREE.PlaneGeometry(0.22, 0.028), new THREE.MeshBasicMaterial({color:0x8899bb, side:THREE.DoubleSide, fog:false}));
+  bar.position.y = -mesh.geometry.parameters.height/2 - 0.03; bar.userData.panel = mesh; mesh.add(bar);
+  mesh.userData.handle = bar; mesh.userData.home = {p:mesh.position.clone(), q:mesh.quaternion.clone()};
+}
+addHandle(panel);
+function panelItems(){
+  const items = [], row = r => 70 + r*70;
+  const names = entries(), per = names.length > 8 ? 7 : 8;
+  const start = names.length > 8 ? (objPage % Math.ceil(names.length/per))*per : 0;
+  names.slice(start, start+per).forEach((e,r) => items.push({x:0, y:row(r), w:300, h:62, t:e.label, target:e.name}));
+  if (names.length > 8) items.push({x:0, y:row(7), w:300, h:62, t:'more ›', more:true});
+  items.push({x:0, y:row(8), w:300, h:62, t:'+ Add structure', cmd:'add'});
+  actions(chosen).forEach(([, list], c) => list.forEach(([t,cmd,active], r) => items.push({x:300+c*250, y:row(r), w:250, h:62, t, cmd, active})));
+  [ALWAYS, SELECT.slice(0,7), [...SELECT.slice(7), ...SCENE], FIND].forEach((list, line) =>
+    list.forEach(([t,cmd,active], i) => items.push({x:i*150, y:720+line*75, w:150, h:68, t, cmd, active, always:true, line})));
+  return items;
+}
+function drawPanel(){
+  if (typeof pc === 'undefined') return;
+  renderUI(); renderSeq(); drawSeq(); drawGlow();
+  const g = pc.getContext('2d'); g.fillStyle = '#1a202b'; g.fillRect(0,0,1050,1020);
+  g.textAlign = 'center'; g.fillStyle = '#9ad'; g.font = 'bold 32px sans-serif';
+  [['FoldVerse',150],['Show',425],['Color',675],['View',925]].forEach(([t,x]) => g.fillText(t, x, 46));
+  g.fillRect(0, 710, 1050, 4);
+  g.font = '28px sans-serif';
+  for (const it of panelItems()){
+    const obj = it.target && objects.find(o => o.name === it.target);
+    g.fillStyle = it.target === chosen || isOn(it.active) ? '#4a6fa5' : it.always ? ['#3a3350','#2f4a46','#2f4a46','#4d3a2c'][it.line] : '#2d3748';
+    g.fillRect(it.x+5, it.y, it.w-10, it.h);
+    if (hoverKey === it.x+','+it.y){ g.strokeStyle = '#fff'; g.lineWidth = 4; g.strokeRect(it.x+5, it.y, it.w-10, it.h); }
+    g.font = it.always ? '22px sans-serif' : '28px sans-serif';
+    let text = it.t; for (let k=text.length; g.measureText(text).width > it.w-14 && k>6; k--) text = it.t.slice(0, Math.ceil(k/2)) + '…' + it.t.slice(-Math.floor(k/2));
+    g.fillStyle = obj && !obj.on ? '#667' : '#fff'; g.fillText(text, it.x+it.w/2, it.y+it.h/2+10);
+  }
+  pt.needsUpdate = true;
+}
+function itemAt(uv){
+  const x = uv.x*1050, y = (1-uv.y)*1020;
+  return panelItems().find(i => x >= i.x && x < i.x+i.w && y >= i.y && y < i.y+i.h);
+}
+const buttonAt = uv => itemAt(uv)?.cmd;
+// pointing at an object name opens its buttons
+function panelHover(it){
+  const key = it ? it.x+','+it.y : '';
+  if (key === hoverKey) return;
+  hoverKey = key; if (it?.target) chosen = it.target; drawPanel();
+}
+function panelClick(it){
+  if (it?.more) objPage++; else if (it?.target) chosen = it.target; else if (it) return run(it.cmd);
+  drawPanel();
+}
+// in-headset sequence panel, above the molecule
+const qc = document.createElement('canvas'); qc.width = 1200; qc.height = 400;
+const qt = new THREE.CanvasTexture(qc); qt.colorSpace = THREE.SRGBColorSpace;
+const seqPanel = new THREE.Mesh(new THREE.PlaneGeometry(0.9, 0.3), new THREE.MeshBasicMaterial({map:qt}));
+seqPanel.position.set(0, 1.75, -0.95); seqPanel.rotation.x = 0.2; seqPanel.visible = false; ui.add(seqPanel); addHandle(seqPanel);
+function seqItems(){
+  const chains = seqChains(), c = chains[seqAt] ?? chains[0]; if (!c) return [];
+  const pages = Math.ceil(c.res.length/100), turn = d => () => { seqPage = (seqPage+d+pages) % pages; seqOver = -1; drawSeq(); };
+  const items = [{x:0,y:0,w:90,h:70,t:'‹',fn:() => seqStep(-1)}, {x:90,y:0,w:90,h:70,t:'›',fn:() => seqStep(1)},
+    {x:860,y:0,w:110,h:70,t:'◂',fn:turn(-1)}, {x:970,y:0,w:110,h:70,t:'▸',fn:turn(1)}, {x:1090,y:0,w:110,h:70,t:'×',fn:() => run('seq')}];
+  const start = (seqPage % pages)*100;
+  c.res.slice(start, start+100).forEach((r,k) => items.push({x:100+(k%25)*44, y:80+Math.floor(k/25)*80, w:44, h:80, t:letter(r), r, res:c.res, i:start+k}));
+  return items;
+}
+function drawSeq(){
+  const chains = seqChains(), c = chains[seqAt] ?? chains[0];
+  seqPanel.visible = !!(seqOpen && c && renderer.xr.isPresenting);
+  if (!seqPanel.visible) return;
+  const g = qc.getContext('2d'); g.fillStyle = '#1a202b'; g.fillRect(0,0,1200,400);
+  g.textAlign = 'center'; g.font = 'bold 36px monospace';
+  for (const it of seqItems()){
+    g.fillStyle = it.r ? (seqOver === it.i ? '#4a6fa5' : chosenResidue(it.r) ? '#c2489a' : '#2d3748') : '#35567a';
+    g.fillRect(it.x+2, it.y+4, it.w-4, it.h-8);
+    g.fillStyle = '#fff'; g.fillText(it.t, it.x+it.w/2, it.y+it.h/2+12);
+    if (it.r && it.i % 25 === 0){ g.fillStyle = '#9ad'; g.fillText(it.r.resi, 50, it.y+it.h/2+12); }
+  }
+  const over = c.res[seqOver];
+  g.fillStyle = '#9ad'; g.font = '30px sans-serif';
+  g.fillText(`${c.o.name.slice(0,24)} · ${c.id}  ${over ? over.resn + ' ' + over.resi : ''}`, 520, 46);
+  qt.needsUpdate = true;
+}
+function seqItemAt(uv){ const x = uv.x*1200, y = (1-uv.y)*400; return seqItems().find(i => x >= i.x && x < i.x+i.w && y >= i.y && y < i.y+i.h); }
+
+// bring molecule, panel and keyboard in front of wherever you are now standing
+function center(){
+  const cam = renderer.xr.isPresenting ? renderer.xr.getCamera() : camera;
+  const head = new THREE.Vector3().setFromMatrixPosition(cam.matrixWorld);
+  const dir = new THREE.Vector3(0,0,-1).transformDirection(cam.matrixWorld);
+  const yaw = renderer.xr.isPresenting ? Math.atan2(-dir.x, -dir.z) : 0;
+  const front = new THREE.Vector3(-Math.sin(yaw), 0, -Math.cos(yaw));
+  holder.position.copy(head).addScaledVector(front, 0.8); holder.position.y = head.y - 0.2;
+  ui.rotation.y = yaw;                          // panels keep wherever you dragged them, relative to you
+  ui.position.set(head.x, head.y - 1.4, head.z);
+}
+drawPanel();
+
+// in-headset keyboard. Each row: [label, width in units]
+const ROWS = [
+  '1234567890'.split(''), 'qwertyuiop'.split(''), [...'asdfghjkl', '+'], [...'zxcvbnm', ',', '-', '.'],
+  [['Shift',1.5],['(',1],[')',1],['space',3],['⌫',1],['↑',1],['Enter',1.5]],
+].map(r => r.map(k => Array.isArray(k) ? k : [k,1]));
+const kc = document.createElement('canvas'); kc.width = 1000; kc.height = 700;
+const kt = new THREE.CanvasTexture(kc); kt.colorSpace = THREE.SRGBColorSpace;
+const keyboard = new THREE.Mesh(new THREE.PlaneGeometry(0.7, 0.49), new THREE.MeshBasicMaterial({map:kt}));
+keyboard.position.set(0, 0.72, -0.55); keyboard.rotation.order = 'YXZ'; keyboard.rotation.x = -0.6; keyboard.visible = false; ui.add(keyboard); addHandle(keyboard);
+let typed = '', shift = false; const past = []; let back = 0;
+// suggestions depend on what has been typed so far; values come from the loaded structure
+let page = 0, pageKey = '';
+function suggest(){
+  const words = typed.replace(/,/g,' , ').split(/\s+/).filter(Boolean);
+  let partial = /[\s,]$/.test(typed) ? '' : (words.pop() ?? '');
+  const options = () => {
+    const verb = words[0], prev = words.at(-1), uniq = f => [...new Set(atoms.map(f))];
+    const names = objects.map(o => o.name);
+    if (!verb) return [['show','hide','color','zoom','distance','fetch','align','center','remove','enable','disable'], 'choose a command'];
+    if (verb==='rename'){
+      if (words.length===1) return [[...names, ...selections.map(x => x.name)], 'which one'];
+      if (!words.includes(',')) return [[','], 'then the new name'];
+      return prev===',' ? [NAME_IDEAS, 'type the new name, or pick one'] : [[], 'Enter to rename'];
+    }
+    if (['align','remove','enable','disable'].includes(verb)){
+      if (words.length===1) return [['all', ...names], 'which object'];
+      if (verb!=='align') return [[], 'Enter to run'];
+      if (!words.includes(',')) return [[','], 'Enter: align onto ' + names[0] + ', or choose a target'];
+      return prev===',' ? [names, 'align onto'] : [[], 'Enter to run'];
+    }
+    if (!words.includes(',')){
+      if (verb==='show' || verb==='hide') return words.length===1 ? [['cartoon','sticks','lines','spheres','surface'], 'what to '+verb] : [[','], 'then a selection'];
+      if (verb==='color') return words.length===1 ? [['chain','element','spectrum','plddt','hydro','charge','red','green','blue','grey','yellow','orange','magenta','cyan','white'], 'which colour'] : [[','], 'then a selection'];
+    }
+    if (verb==='fetch') return [[], 'PDB ID, e.g. 1ubq (own files: exit VR, Choose Files)'];
+    if (prev==='chain') return [uniq(a=>a.chain), 'which chain'];
+    if (prev==='resn'){ const all = uniq(a=>a.resn); return [[...all.filter(r=>!RES.includes(r)), ...all.filter(r=>RES.includes(r))], 'residue name (ligands first)']; }
+    if (prev==='elem') return [uniq(a=>a.elem), 'which element'];
+    if (prev==='name') return [['CA','CB','N','C','O'].concat(uniq(a=>a.name).filter(x=>!['CA','CB','N','C','O'].includes(x))), 'atom name'];
+    if (prev==='resi') return [[], 'type a number or range: 45, 10-20, 5+8+12'];
+    const complete = ['all','polymer','organic','solvent', ...names, ...selections.map(x => x.name)].includes(prev) || ['chain','resn','resi','name','elem'].includes(words.at(-2));
+    if (complete) return [verb==='distance' && !words.includes(',') ? ['and',','] : ['and','or'], 'Enter to run, or add more'];
+    return [[...selections.map(x => x.name), ...(names.length>1 ? names : []), 'chain','resn','resi','name','polymer','organic','not','elem','all','solvent'], 'select by'];
+  };
+  let [list, hint] = options();
+  if (partial){
+    const hits = list.filter(x => x.toLowerCase().startsWith(partial.toLowerCase()));
+    if (hits.length) list = hits;
+    else { words.push(partial); partial = ''; [list, hint] = options(); }
+  }
+  const key = words.join(' ') + '|' + partial; if (key !== pageKey){ page = 0; pageKey = key; }
+  const paged = list.length > 8, pages = Math.ceil(list.length/7);
+  const chips = paged ? [...list.slice((page%pages)*7, (page%pages)*7+7), 'more ›'] : list;
+  return {chips, hint, partial};
+}
+function complete(word){
+  if (word==='more ›'){ page++; return; }
+  const {partial} = suggest();
+  typed = typed.slice(0, typed.length - partial.length);
+  typed = word===',' ? typed.trimEnd() + ', ' : typed + word + ' ';
+}
+
+function drawKeys(){
+  if (typeof kc === 'undefined') return;
+  const g = kc.getContext('2d'); g.fillStyle = '#1a202b'; g.fillRect(0,0,1000,700);
+  g.textAlign = 'left'; g.fillStyle = '#fff'; g.font = '32px monospace'; g.fillText('> ' + typed.slice(-46) + '_', 14, 40);
+  const {chips, hint} = suggest();
+  g.fillStyle = '#9ad'; g.font = '24px sans-serif'; g.fillText((typed ? hint : lastMsg || hint).slice(0,80), 14, 82);
+  g.textAlign = 'center'; g.font = '28px sans-serif';
+  chips.forEach((t,i) => { g.fillStyle = '#35567a'; g.fillRect(i*125+4, 104, 117, 91); g.fillStyle = '#fff'; g.fillText(t, i*125+62, 160, 110); });
+  g.font = '32px sans-serif';
+  ROWS.forEach((row,r) => { let x = 0; for (const [k,w] of row){
+    g.fillStyle = k==='Shift' && shift ? '#4a6fa5' : '#2d3748'; g.fillRect(x+4, 203+r*99, w*100-8, 91);
+    g.fillStyle = '#fff'; g.fillText(shift && k.length===1 ? k.toUpperCase() : k, x+w*50, 259+r*99); x += w*100; } });
+  kt.needsUpdate = true;
+}
+function press(k){
+  if (k.startsWith?.('hint:')) complete(k.slice(5));
+  else if (k==='Shift') shift = !shift;
+  else if (k==='⌫') typed = typed.slice(0,-1);
+  else if (k==='space') typed += ' ';
+  else if (k==='↑') { back = Math.min(back+1, past.length); typed = past[past.length-back] ?? typed; }
+  else if (k==='Enter') { const line = typed; if (line){ past.push(line); typed = ''; back = 0; run(line); } }
+  else { typed += shift ? k.toUpperCase() : k; shift = false; }
+  drawKeys();
+}
+function keyAt(uv){
+  const y = (1-uv.y)*700; let x = uv.x*1000;
+  if (y >= 104 && y < 203){ const chip = suggest().chips[Math.floor(x/125)]; return chip && 'hint:' + chip; }
+  const r = Math.floor((y - 203)/99);
+  for (const [k,w] of ROWS[r] || []){ if (x < w*100) return k; x -= w*100; }
+}
+drawKeys();
+
+// controllers: trigger = panel button or pick atom (two picks = distance); grip = grab; two grips = scale
+const ray = new THREE.Raycaster(), tmp = new THREE.Matrix4();
+const hands = [0,1].map(i => {
+  const c = renderer.xr.getController(i);
+  c.userData.ray = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3(0,0,-2)]),
+    new THREE.LineBasicMaterial({transparent:true}));
+  c.add(c.userData.ray);
+  c.userData.grip = false;
+  // bare hands: pinch on keys to type, pinch elsewhere to grab, quick still pinch to pick an atom
+  c.addEventListener('connected', e => c.userData.hand = !!e.data.hand);
+  c.addEventListener('disconnected', () => { c.userData.pinch = null; c.userData.fist = c.userData.grip = false; regrab(); if (moving?.c === c) moving = null; });
+  c.addEventListener('selectstart', () => {
+    if (c.userData.fist) return;
+    if (!c.userData.hand || aimsAtUI(c)) return trigger(c);
+    c.userData.pinch = {at:c.position.clone(), t:performance.now()};
+    c.userData.grip = true; regrab();
+  });
+  c.addEventListener('selectend', () => {
+    if (moving?.c === c) moving = null;
+    const pinch = c.userData.pinch; if (!pinch) return;
+    c.userData.pinch = null; c.userData.grip = false; regrab();
+    if (performance.now()-pinch.t < 300 && c.position.distanceTo(pinch.at) < 0.02) trigger(c);
+  });
+  c.addEventListener('squeezestart', () => { c.userData.grip = true; regrab(); });
+  c.addEventListener('squeezeend', () => { c.userData.grip = false; regrab(); });
+  scene.add(c); return c;
+});
+function aim(c){
+  tmp.extractRotation(c.matrixWorld);
+  ray.ray.origin.setFromMatrixPosition(c.matrixWorld);
+  ray.ray.direction.set(0,0,-1).applyMatrix4(tmp);
+}
+// nearest visible panel or drag bar under the current ray
+function uiHit(){
+  const open = [keyboard, panel, seqPanel].filter(m => m.visible);
+  return ray.intersectObjects([...open, ...open.map(m => m.userData.handle)], false)[0];
+}
+function aimsAtUI(c){ aim(c); return !!uiHit(); }
+let moving = null;
+function trigger(c){
+  aim(c);
+  const hit = uiHit();
+  if (!hit) return void pick(atomOnRay(ray.ray));
+  const target = hit.object.userData.panel;
+  if (target){
+    moving = {c, m:target, dist:hit.distance, grip:target.worldToLocal(hit.point.clone())};
+    return;
+  }
+  if (hit.object === keyboard){ const k = keyAt(hit.uv); if (k) press(k); }
+  else if (hit.object === seqPanel){ const it = seqItemAt(hit.uv); if (it?.res) seqClick(it.res, it.i); else it?.fn(); }
+  else panelClick(itemAt(hit.uv));
+}
+function movePanel(){
+  if (!moving) return;
+  aim(moving.c);
+  const at = ray.ray.at(moving.dist, new THREE.Vector3());
+  const head = new THREE.Vector3().setFromMatrixPosition(renderer.xr.getCamera().matrixWorld);
+  const m = moving.m;
+  // turn towards you, keeping the grabbed point under the ray
+  m.lookAt(head); m.updateWorldMatrix(true, false);
+  const q = m.getWorldQuaternion(new THREE.Quaternion());
+  m.position.copy(ui.worldToLocal(at.sub(moving.grip.clone().applyQuaternion(q))));
+}
+let grab = null;
+const worldPos = o => new THREE.Vector3().setFromMatrixPosition(o.matrixWorld);
+function regrab(){
+  // a closed hand follows the wrist, a pinch or controller follows the pointer
+  const on = hands.filter(h => h.userData.grip).map(h => h.userData.fist ? h.userData.anchor : h);
+  holder.updateMatrixWorld();
+  if (on.length === 1) grab = {one:on[0], offset:on[0].matrixWorld.clone().invert().multiply(holder.matrixWorld)};
+  else if (on.length === 2) grab = {two:on, d:worldPos(on[0]).distanceTo(worldPos(on[1])), s:holder.scale.x};
+  else grab = null;
+}
+
+// bare hands: close your hand around the molecule to take hold of it
+const factory = new XRHandModelFactory();
+const skeletons = [0,1].map(i => {
+  const hand = renderer.xr.getHand(i), visual = factory.createHandModel(hand, 'mesh');
+  handModels.push(visual); hand.add(visual); scene.add(hand); return hand;
+});
+// ghost: see-through hand mesh. dots: a small point on each joint, joined by thin bones
+const ghostMat = new THREE.MeshBasicMaterial({color:0x9fc4ff, transparent:true, opacity:0.22, depthWrite:false});
+const dotMat = new THREE.MeshBasicMaterial({color:0xbfd8ff, transparent:true, opacity:0.75});
+const BONES = [['wrist','thumb-metacarpal','thumb-phalanx-proximal','thumb-phalanx-distal','thumb-tip'],
+  ...['index','middle','ring','pinky'].map(f => ['wrist', ...['-metacarpal','-phalanx-proximal','-phalanx-intermediate','-phalanx-distal','-tip'].map(x => f+'-finger'+x)])];
+const dotHands = skeletons.map(() => {
+  const dots = new THREE.InstancedMesh(sphereGeo, dotMat, 25), bones = new THREE.InstancedMesh(cylGeo, dotMat, 24);
+  for (const m of [dots, bones]){ m.frustumCulled = false; m.visible = false; scene.add(m); }
+  return {dots, bones};
+});
+function drawHands(){
+  skeletons.forEach((hand,i) => {
+    const {dots, bones} = dotHands[i], j = hand.joints || {};
+    dots.visible = bones.visible = handStyle === 'dots' && renderer.xr.isPresenting && hand.visible && !!j.wrist;
+    if (handStyle === 'ghost') handModels[i].traverse(o => { if (o.isMesh && o.material !== ghostMat) o.material = ghostMat; });
+    if (!dots.visible) return;
+    let d = 0, b = 0;
+    const seen = new Set();
+    for (const chain of BONES) chain.forEach((name,k) => {
+      if (!j[name]) return;
+      const at = worldPos(j[name]);
+      if (!seen.has(name)){ seen.add(name); dummy.position.copy(at); dummy.quaternion.identity(); dummy.scale.setScalar(name.endsWith('tip') ? 0.007 : 0.0045); dummy.updateMatrix(); dots.setMatrixAt(d++, dummy.matrix); }
+      if (k && j[chain[k-1]]){ segment(worldPos(j[chain[k-1]]), at, 0.0018); dummy.updateMatrix(); bones.setMatrixAt(b++, dummy.matrix); }
+    });
+    dots.count = d; bones.count = b; dots.instanceMatrix.needsUpdate = bones.instanceMatrix.needsUpdate = true;
+  });
+}
+function touching(point){
+  model.updateWorldMatrix(true, false);
+  const local = model.worldToLocal(point.clone()), r = 0.08/holder.scale.x;
+  return atoms.some(a => a.obj.on && a.show.size && local.distanceToSquared(a.p) < r*r);
+}
+function letGo(c){ if (!c.userData.fist) return; c.userData.fist = c.userData.grip = false; regrab(); }
+function checkFist(c, hand){
+  const j = hand.joints || {}, names = ['wrist','middle-finger-phalanx-proximal','middle-finger-tip','ring-finger-tip','pinky-finger-tip'];
+  if (!hand.visible || names.some(n => !j[n])){ c.userData.closed = false; return letGo(c); }
+  const [wrist, knuckle, ...tips] = names.map(n => j[n].getWorldPosition(new THREE.Vector3()));
+  const curl = tips.reduce((t,p) => t + p.distanceTo(wrist), 0) / 3 / (wrist.distanceTo(knuckle) || 1);
+  if (!c.userData.closed && curl < 1.35){
+    c.userData.closed = true;
+    if (touching(wrist.clone().add(knuckle).multiplyScalar(0.5))){
+      c.userData.pinch = null; c.userData.anchor = j['wrist']; c.userData.fist = c.userData.grip = true; regrab();
+    }
+  } else if (c.userData.closed && curl > 1.6){ c.userData.closed = false; letGo(c); }
+}
+
+document.getElementById('cmd').addEventListener('keydown', e => { if (e.key==='Enter'){ run(e.target.value); e.target.value=''; } });
+$('file').addEventListener('change', async e => {
+  for (const f of [...e.target.files]){
+    try { load(await f.text(), f.name); } catch (err) { log(err.message); }
+  }
+  e.target.value = '';
+});
+renderer.xr.addEventListener('sessionstart', () => {
+  panel.visible = keyboard.visible = true; savedGrid = gridOn; passthrough = inAR(); if (passthrough){ gridOn = false; arHands = handStyle; handStyle = 'off'; }   // in AR you see your real hands
+  centerIn = 10;   // once the headset knows where your head is, bring everything to your height
+  applyScene(); drawPanel();
+});
+renderer.xr.addEventListener('sessionend', () => {
+  panel.visible = keyboard.visible = seqPanel.visible = false; passthrough = false; gridOn = savedGrid; moving = null; if (arHands){ handStyle = arHands; arHands = null; }
+  for (const h of dotHands) h.dots.visible = h.bones.visible = false;
+  for (const c of hands){ c.userData.pinch = null; c.userData.fist = c.userData.closed = c.userData.grip = false; }
+  grab = null; applyScene(); drawPanel();
+});
+
+// desktop: drag to rotate, wheel to zoom
+let drag = null, moved = 0;
+const mouseRay = e => { ray.setFromCamera(new THREE.Vector2(e.clientX/innerWidth*2-1, 1-e.clientY/innerHeight*2), camera); return ray.ray; };
+renderer.domElement.addEventListener('pointerdown', e => { if (menuOpen){ menuOpen = false; renderUI(); } drag = [e.clientX, e.clientY]; moved = 0; });
+renderer.domElement.addEventListener('pointerup', e => { if (drag && moved < 5) pick(atomOnRay(mouseRay(e))); });
+addEventListener('pointerup', () => drag = null);
+addEventListener('pointermove', e => {
+  if (!drag){ if (!renderer.xr.isPresenting) setHover(e.target===renderer.domElement ? atomOnRay(mouseRay(e)) : null); return; }
+  moved += Math.abs(e.clientX-drag[0]) + Math.abs(e.clientY-drag[1]);
+  holder.rotateOnWorldAxis(UP, (e.clientX-drag[0])*0.008);
+  holder.rotateOnWorldAxis(new THREE.Vector3(1,0,0), (e.clientY-drag[1])*0.008);
+  drag = [e.clientX, e.clientY];
+});
+renderer.domElement.addEventListener('wheel', e => holder.scale.multiplyScalar(e.deltaY>0 ? 0.9 : 1.1));
+addEventListener('resize', () => { camera.aspect = innerWidth/innerHeight; camera.updateProjectionMatrix(); renderer.setSize(innerWidth, innerHeight); });
+camera.lookAt(holder.position);
+
+renderer.setAnimationLoop(() => {
+  if (renderer.xr.isPresenting){
+    if (centerIn && !--centerIn) center();
+    hands.forEach((c,i) => checkFist(c, skeletons[i]));
+    movePanel(); drawHands();
+    for (const c of hands){
+      const r = c.userData.ray, bare = !!c.userData.hand;
+      r.visible = !(bare && c.userData.grip);
+      r.material.opacity = bare ? 0.3 : 0.8;
+      aim(c); r.scale.z = bare ? Math.min(uiHit()?.distance ?? 0.7, 2)/2 : 1;
+    }
+  }
+  if (grab?.one){
+    grab.one.matrixWorld.clone().multiply(grab.offset).decompose(holder.position, holder.quaternion, new THREE.Vector3());
+  } else if (grab?.two){
+    holder.scale.setScalar(grab.s * worldPos(grab.two[0]).distanceTo(worldPos(grab.two[1])) / grab.d);
+  }
+  if (renderer.xr.isPresenting){
+    let found = null, over;
+    for (const h of hands){ if (h.userData.grip || moving) continue; aim(h); const hit = uiHit(); if (hit?.object === panel){ over = itemAt(hit.uv); break; } }
+    panelHover(over);
+    if (seqPanel.visible){
+      let at = -1;
+      for (const h of hands){ aim(h); const hit = uiHit(); if (hit?.object === seqPanel){ at = seqItemAt(hit.uv)?.i ?? -1; break; } }
+      if (at !== seqOver){ seqOver = at; drawSeq(); }
+    }
+    for (const h of hands) if (!found && !h.userData.grip && !aimsAtUI(h)) found = atomOnRay(ray.ray);
+    setHover(found);
+  }
+  sizeOverlays();
+  renderer.render(scene, camera);
+});
+window.foldverse = {dotHands, room, ui, handModels, seqPanel, seqItems, selections:() => selections, panelItems, itemAt, objects:() => objects, measures, panel, buttonAt, holder, model, press, keyAt, keyboard, scene, camera,run, load, select, atoms:() => atoms};
+</script>
+</body>
+</html>
