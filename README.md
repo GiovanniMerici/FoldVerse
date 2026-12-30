@@ -52,10 +52,6 @@ On desktop, **drag** to rotate, **scroll** to zoom, and **click** to select. Cho
 
 **Alignment** uses the best sequence-matched chain pair and fits Cα or phosphorus atoms with outlier rejection. For a multichain complex, the reported RMSD describes the retained residue pairs in that fit.
 
-## Hosting on GitHub Pages
-
-Place the viewer in the publishing directory as `index.html` and serve it over HTTPS. No build step is required. The page loads [Three.js](https://threejs.org/) from jsDelivr. Local structure files are parsed in the browser. The `fetch` command requests a structure by ID from the [RCSB Protein Data Bank](https://www.rcsb.org/).
-
 ## Project status
 
 FoldVerse is an independent project. It is not affiliated with or endorsed by Meta or Schrödinger. The headset name identifies the hardware used for testing.
